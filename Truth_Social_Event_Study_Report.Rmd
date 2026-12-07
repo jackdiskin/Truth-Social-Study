@@ -1,0 +1,794 @@
+---
+title: "Do Trump's Truth Social Posts Move Stock Prices?"
+subtitle: "An event study of company mentions on Truth Social, 2022–2026"
+date: "`r format(Sys.Date(), '%B %d, %Y')`"
+output:
+  html_document:
+    toc: true
+    toc_float: true
+    toc_depth: 2
+    number_sections: true
+    code_folding: hide
+    df_print: kable
+    theme: flatly
+params:
+  refresh_prices: false   # set to true to re-download prices from Yahoo Finance
+---
+
+```{r setup, include = FALSE}
+knitr::opts_chunk$set(echo = TRUE, message = FALSE, warning = FALSE,
+                      fig.width = 8, fig.height = 4.5, fig.align = "center",
+                      dpi = 150)
+
+library(tidyverse)
+library(lubridate)
+library(quantmod)
+library(scales)
+library(knitr)
+
+# ---- Shared look for every chart -------------------------------------------
+col_pos  <- "#257de0"   # Positive posts (blue)
+col_neg  <- "#f47230"   # Negative posts (orange)
+col_grey <- "#8c8c8c"
+sent_cols <- c(Positive = col_pos, Negative = col_neg)
+
+theme_study <- theme_minimal(base_size = 12) +
+  theme(panel.grid.minor   = element_blank(),
+        panel.grid.major.x = element_blank(),
+        panel.grid.major.y = element_line(colour = "#ececec"),
+        axis.title         = element_text(colour = "#666666", size = 10.5),
+        axis.text          = element_text(colour = "#666666"),
+        plot.title         = element_text(face = "bold", size = 13),
+        plot.subtitle      = element_text(colour = "#666666", size = 10.5),
+        plot.caption       = element_text(colour = "#8c8c8c", size = 8.5, hjust = 0),
+        plot.title.position = "plot",
+        legend.position    = "top",
+        legend.justification = "left",
+        legend.title       = element_blank(),
+        strip.text         = element_text(face = "bold", hjust = 0))
+theme_set(theme_study)
+
+pct  <- function(x, d = 2) paste0(formatC(100 * x, format = "f", digits = d), "%")
+pval <- function(p) ifelse(p < 0.001, "< 0.001", formatC(p, format = "f", digits = 3))
+```
+
+# Summary {-}
+
+```{r pipeline, include = FALSE}
+# =============================================================================
+# This chunk reproduces Truth_Social_Event_Study.R step for step.
+# Everything later in the report only summarises and visualises its output.
+# =============================================================================
+
+# ---- 1. Events ----------------------------------------------------------------
+events_raw <- read_csv("trump_truth_company_events.csv", show_col_types = FALSE)
+
+events <- events_raw %>%
+  filter(us_listed == "Yes") %>%
+  mutate(event_day_t0 = ymd(event_day_t0)) %>%
+  distinct(ticker, event_day_t0, .keep_all = TRUE)
+
+# ---- 2. Windows (trading days) -------------------------------------------------
+est_start <- -250   # estimation window: day -250 to day -11
+est_end   <- -11
+win       <- 10     # event window: day -10 to day +10
+
+# ---- 3. Prices (cached locally so the report knits quickly) ---------------------
+getReturns <- function(ticker) {
+  px <- getSymbols(ticker, src = "yahoo", from = "2021-01-01", auto.assign = FALSE)
+  data.frame(Date = index(px), Adj.Close = as.numeric(Ad(px))) %>%
+    mutate(Daily_Return = Adj.Close / dplyr::lag(Adj.Close) - 1)
+}
+
+cache_file <- "price_cache.rds"
+if (!params$refresh_prices && file.exists(cache_file)) {
+  cache <- readRDS(cache_file)
+} else {
+  tickers <- unique(events$ticker)
+  cache <- list(
+    sp     = getReturns("^GSPC") %>% select(Date, SP_Daily_Return = Daily_Return),
+    prices = setNames(lapply(tickers, function(tk)
+               tryCatch(getReturns(tk), error = function(e) NULL)), tickers),
+    pulled = Sys.time())
+  saveRDS(cache, cache_file)
+}
+sp     <- cache$sp
+prices <- cache$prices
+
+# ---- 4. One block of rows (day -250 to +10) per event ---------------------------
+drop_reason <- character(nrow(events))
+stock <- vector("list", nrow(events))
+for (i in seq_len(nrow(events))) {
+  px <- prices[[events$ticker[i]]]
+  if (is.null(px)) { drop_reason[i] <- "No price data on Yahoo"; next }
+  px <- merge(px, sp, by = "Date")
+  t0 <- which(px$Date >= events$event_day_t0[i])[1]
+  if (is.na(t0) || t0 + win > nrow(px)) { drop_reason[i] <- "Fewer than 10 trading days after post"; next }
+  if (t0 + est_start < 2)               { drop_reason[i] <- "Less than 250 days of trading history"; next }
+  rows <- px[(t0 + est_start):(t0 + win), ]
+  rows$event_time <- est_start:win
+  rows$Stock      <- events$event_id[i]
+  rows$ticker     <- events$ticker[i]
+  rows$sentiment  <- events$sentiment[i]
+  stock[[i]] <- rows
+}
+stock <- bind_rows(stock) %>%
+  mutate(estimation_window = as.integer(event_time >= est_start & event_time <= est_end))
+
+# ---- 5. Market model: alpha and beta for each event ------------------------------
+params_mm <- stock %>%
+  filter(estimation_window == 1) %>%
+  group_by(Stock) %>%
+  group_modify(~ {
+    fit <- lm(Daily_Return ~ SP_Daily_Return, data = .x)
+    tibble(alpha = coef(fit)[1], beta = coef(fit)[2], r2 = summary(fit)$r.squared)
+  }) %>% ungroup()
+
+# ---- 6. Abnormal returns and CARs ------------------------------------------------
+stock2 <- stock %>%
+  inner_join(params_mm, by = "Stock") %>%
+  mutate(Expected_Return  = alpha + beta * SP_Daily_Return,
+         Daily_Abn_Return = Daily_Return - Expected_Return)
+
+event_window <- stock2 %>%
+  filter(event_time >= -win) %>%
+  arrange(Stock, event_time) %>%
+  group_by(Stock) %>%
+  mutate(CAR      = cumsum(Daily_Abn_Return),                        # day -10 onward
+         post_CAR = if_else(event_time >= 0,
+                            cumsum(if_else(event_time >= 0, Daily_Abn_Return, 0)),
+                            NA_real_)) %>%                            # day 0 onward
+  ungroup() %>%
+  left_join(events %>% select(Stock = event_id, company, sector, trump_status,
+                              has_action_or_threat, company_is_primary_target,
+                              market_session_at_post, first_mention_of_ticker,
+                              post_text, event_day_t0),
+            by = "Stock") %>%
+  mutate(sentiment = factor(sentiment, levels = c("Positive", "Negative")))
+
+# ---- 7. Price-data quality screen (not in the original script) ------------------
+# A real stock almost never moves more than 30% in a day. A ticker whose Yahoo
+# series does so repeatedly has broken data (e.g. a ticker that was reassigned
+# after a merger), so its events are set aside.
+price_screen <- tibble(ticker = names(prices)) %>%
+  mutate(days_over_30 = map_int(prices, ~ if (is.null(.x)) NA_integer_ else
+                                  sum(abs(.x$Daily_Return) > 0.30, na.rm = TRUE)),
+         max_price    = map_dbl(prices, ~ if (is.null(.x)) NA_real_ else max(.x$Adj.Close)))
+bad_tickers <- price_screen$ticker[which(price_screen$days_over_30 >= 5)]
+
+ew_all       <- event_window                                  # = original script
+event_window <- ew_all %>% filter(!ticker %in% bad_tickers)   # = main analysis
+
+# ---- 8. Helpers for summaries ----------------------------------------------------
+mean_ci <- function(x) {
+  x <- x[!is.na(x)]; n <- length(x); m <- mean(x); se <- sd(x) / sqrt(n)
+  tibble(mean = m, se = se, lo = m - qt(.975, n - 1) * se,
+         hi = m + qt(.975, n - 1) * se, n = n,
+         t = m / se, p = 2 * pt(-abs(m / se), n - 1))
+}
+
+day0     <- event_window %>% filter(event_time == 0)
+t_day0   <- day0 %>% group_by(sentiment) %>% reframe(mean_ci(Daily_Abn_Return))
+t_post10 <- event_window %>% filter(event_time == win) %>%
+  group_by(sentiment) %>% reframe(mean_ci(post_CAR))
+
+t_day0_all   <- ew_all %>% filter(event_time == 0) %>%
+  group_by(sentiment) %>% reframe(mean_ci(Daily_Abn_Return))
+t_post10_all <- ew_all %>% filter(event_time == win) %>%
+  group_by(sentiment) %>% reframe(mean_ci(post_CAR))
+
+g <- function(tbl, s, col) tbl[[col]][tbl$sentiment == s]
+n_used     <- n_distinct(event_window$Stock)
+n_used_all <- n_distinct(ew_all$Stock)
+n_bad      <- n_used_all - n_used
+bad_label  <- paste(bad_tickers, collapse = ", ")
+```
+
+```{r summary-numbers, include = FALSE}
+pos0 <- g(t_day0, "Positive", "mean"); pos0_p <- g(t_day0, "Positive", "p")
+neg0 <- g(t_day0, "Negative", "mean"); neg0_p <- g(t_day0, "Negative", "p")
+pos10 <- g(t_post10, "Positive", "mean"); pos10_p <- g(t_post10, "Positive", "p")
+neg10 <- g(t_post10, "Negative", "mean"); neg10_p <- g(t_post10, "Negative", "p")
+sig <- function(p) ifelse(p < 0.05, "statistically significant at the 5% level",
+                   ifelse(p < 0.10, "borderline: significant at the 10% level but not at 5%",
+                                    "not statistically significant"))
+```
+
+**Question.** When Donald Trump names a publicly traded company in a Truth Social
+post, does that company's stock move in a way the overall market can't explain, and
+does it depend on whether the post praises or attacks the company?
+
+**What we did.** We collected `r nrow(events_raw)` company mentions in Trump's
+Truth Social posts from `r format(min(events_raw$date_et), "%B %Y")` to
+`r format(max(events_raw$date_et), "%B %Y")` and read each one to label it
+**positive** or **negative** toward the company. For `r n_used` of those mentions,
+we used a standard **event study** to compare each stock's actual return with the
+return we would have expected given what the S&P 500 did that day.
+
+**What we found.**
+
+* **Positive posts:** on the first trading day a post could affect ("day 0"), the
+  mentioned stock beat its expected return by **`r pct(pos0)`** on average
+  (p = `r pval(pos0_p)`). That is `r sig(pos0_p)`.
+  Over the following ten trading days the cumulative effect was
+  `r pct(pos10)` (p = `r pval(pos10_p)`), so there's no evidence of a lasting move.
+* **Negative posts:** the average day-0 abnormal return was **`r pct(neg0)`**
+  (p = `r pval(neg0_p)`), `r sig(neg0_p)`. Despite the hostile tone, attacked
+  companies showed little measurable reaction on average.
+* **Overall:** the market responds weakly at most. Any effect is small (well under
+  1% on the day), short-lived, and dwarfed by normal day-to-day noise in individual
+  stocks.
+
+> **A note on data quality.** The Yahoo Finance price series for
+> `r bad_label` is corrupted (see [Checking the price data](#price-check)), so its
+> `r n_bad` events are left out of the main analysis. Running the original
+> `Truth_Social_Event_Study.R`, which keeps them, gives a day-0 average of
+> `r pct(g(t_day0_all, "Positive", "mean"))` for positive posts and
+> `r pct(g(t_day0_all, "Negative", "mean"))` for negative posts. The negative-post
+> result changes noticeably because one corrupted price falls on an event day.
+
+<br>
+
+# Background and motivation
+
+Presidential statements about specific companies used to be rare and mostly
+formal. On social media they're frequent, informal, and immediate. Between 2017 and
+2021, research on Trump's Twitter posts found that tweets about individual firms
+sometimes moved their share prices, especially in the first minutes and hours.
+After he was removed from Twitter in January 2021, Trump moved his posting to
+**Truth Social**, a platform he owns, and kept posting there through his 2024
+campaign and into his second term.
+
+That raises a natural question for investors and for anyone studying political
+influence on markets: **do markets still react when the President (or
+then-candidate) singles out a company on Truth Social?** If markets are
+efficient, a post should move a stock only if it carries new information
+about the company's future profits, such as a threatened tariff, a lost government
+contract, or regulatory attention. A post that only expresses an opinion should
+have little or no effect.
+
+**Hypotheses.**
+
+1. *Positive posts* (praise, endorsements, announced deals) raise the mentioned
+   company's stock price relative to the market.
+2. *Negative posts* (attacks, boycotts, threats) lower it.
+3. Any reaction is concentrated on the first trading day after the post, the
+   **event day**, rather than spread over the following weeks.
+
+# Data
+
+## Building the list of events
+
+Our unit of observation is an **event**: one company mentioned in one post. We
+built the list from an archive of Trump's Truth Social posts, kept every post that
+named a publicly traded company or one of its well-known brands (e.g. "CNN" →
+Warner Bros. Discovery, "Instagram" → Meta), and recorded for each one:
+
+* the **company and ticker**, its exchange and sector;
+* the **sentiment** toward the company (positive / negative), labelled by reading
+  the full post text;
+* the **timestamp** and which part of the trading day it fell in;
+* the **event day (day 0)**: the first trading session in which the market could
+  react. A post at 2 pm on a Tuesday has day 0 = Tuesday; a post at 9 pm on a Tuesday,
+  or anywhere over a weekend, has day 0 = the next trading day;
+* extra context, such as whether the post contained an explicit threat or action,
+  whether the company was the main target, and Trump's status at the time.
+
+Some of the posts in our data:
+
+```{r example-posts}
+set.seed(280)
+events %>%
+  group_by(sentiment) %>% slice_sample(n = 3) %>% ungroup() %>%
+  transmute(Date = date_et, Company = company, Sentiment = sentiment,
+            `Post (excerpt)` = str_trunc(str_squish(post_text), 160)) %>%
+  kable()
+```
+
+## From raw mentions to the final sample
+
+Not every mention can be studied. We keep only U.S.-listed stocks (foreign-only
+listings have no comparable U.S. market benchmark), keep one event per stock per
+event day (several posts about the same company on the same day are one shock to the
+price), and need enough price history to estimate a "normal" return.
+
+```{r sample-funnel}
+drop_tbl <- tibble(reason = drop_reason[drop_reason != ""]) %>% count(reason)
+n_dupes  <- sum(events_raw$us_listed == "Yes") - nrow(events)
+
+funnel <- tribble(
+  ~Step, ~Events,
+  "Company mentions collected",                         nrow(events_raw),
+  "  – not listed on a U.S. exchange",                  -sum(events_raw$us_listed != "Yes"),
+  "  – same stock, same event day (duplicate)",         -n_dupes
+) %>%
+  bind_rows(tibble(Step = paste0("  – ", tolower(substr(drop_tbl$reason, 1, 1)),
+                                 substr(drop_tbl$reason, 2, 100)),
+                   Events = -drop_tbl$n)) %>%
+  bind_rows(tibble(Step = paste0("  – corrupted price data (", bad_label, ")"),
+                   Events = -n_bad)) %>%
+  bind_rows(tibble(Step = "**Events in the final analysis**", Events = n_used))
+kable(funnel, align = c("l", "r"))
+```
+
+The final sample has **`r sum(day0$sentiment == "Positive")` positive** and
+**`r sum(day0$sentiment == "Negative")` negative** events across
+**`r n_distinct(event_window$ticker)` companies**.
+
+## What the posts look like
+
+```{r timeline, fig.height = 4}
+events_q <- events_raw %>%
+  filter(us_listed == "Yes") %>%
+  mutate(quarter = floor_date(ymd(date_et), "quarter"),
+         sentiment = factor(sentiment, levels = c("Positive", "Negative")))
+
+inaug <- as.Date("2025-01-20")
+ggplot(events_q, aes(quarter, fill = sentiment)) +
+  geom_bar(width = 70, colour = "white", linewidth = 0.4) +
+  geom_vline(xintercept = inaug, linetype = "dashed", colour = col_grey) +
+  annotate("text", x = inaug, y = Inf, label = " Second inauguration",
+           hjust = 0, vjust = 1.5, size = 3.2, colour = "#666666") +
+  scale_fill_manual(values = sent_cols) +
+  scale_y_continuous(expand = expansion(mult = c(0, .08))) +
+  labs(title = "Company mentions per quarter",
+       subtitle = "Trump went from mostly attacking companies as a candidate to praising many of them as president",
+       x = NULL, y = "Mentions")
+```
+
+```{r status-table}
+events_raw %>%
+  filter(us_listed == "Yes") %>%
+  count(`Trump's status` = trump_status, sentiment) %>%
+  pivot_wider(names_from = sentiment, values_from = n) %>%
+  mutate(`% positive` = pct(Positive / (Positive + Negative), 0)) %>%
+  kable(align = c("l", "r", "r", "r"))
+```
+
+```{r top-companies, fig.height = 5.5}
+top_co <- events %>%
+  mutate(sentiment = factor(sentiment, levels = c("Positive", "Negative"))) %>%
+  count(ticker, sentiment) %>%
+  group_by(ticker) %>% mutate(total = sum(n)) %>% ungroup() %>%
+  filter(ticker %in% (distinct(., ticker, total) %>% arrange(desc(total), ticker) %>%
+                        slice_head(n = 15) %>% pull(ticker)))
+
+ggplot(top_co, aes(n, reorder(ticker, total), fill = sentiment)) +
+  geom_col(width = 0.7, colour = "white", linewidth = 0.4) +
+  scale_fill_manual(values = sent_cols) +
+  scale_x_continuous(expand = expansion(mult = c(0, .05))) +
+  labs(title = "Most-mentioned companies",
+       subtitle = "Media and Big Tech companies are mostly attacked; Apple, Nvidia and Intel are mostly praised",
+       x = "Events (one per stock per event day)", y = NULL) +
+  theme(panel.grid.major.y = element_blank(),
+        panel.grid.major.x = element_line(colour = "#ececec"))
+```
+
+```{r session, fig.height = 3.6}
+session_order <- c("Pre-market (4:00-9:30 ET)", "Regular session",
+                   "After-hours (close-20:00 ET)", "Overnight (after 20:00 ET)",
+                   "Overnight (before pre-market)", "Weekend", "Market holiday")
+events %>%
+  count(market_session_at_post) %>%
+  mutate(market_session_at_post = factor(market_session_at_post, rev(session_order))) %>%
+  ggplot(aes(n, market_session_at_post)) +
+  geom_col(width = 0.65, fill = col_pos) +
+  geom_text(aes(label = n), hjust = -0.3, size = 3.3, colour = "#666666") +
+  scale_x_continuous(expand = expansion(mult = c(0, .1))) +
+  labs(title = "When the posts land",
+       subtitle = "Most posts arrive outside regular trading hours, so the reaction shows up on the next trading day",
+       x = "Events", y = NULL) +
+  theme(panel.grid.major = element_blank(), axis.text.x = element_blank())
+```
+
+## Checking the price data {#price-check}
+
+Event studies are very sensitive to bad prices: one mis-recorded price creates a
+fake "abnormal return" of tens of percent that can swamp the average across
+hundreds of events. Real stocks almost never move more than 30% in a day, so we
+counted such days in every stock's price history and set aside any stock with
+five or more.
+
+```{r price-screen}
+price_screen %>%
+  filter(!is.na(days_over_30)) %>%
+  slice_max(days_over_30, n = 5, with_ties = FALSE) %>%
+  transmute(Ticker = ticker, `Days with a move over ±30%` = days_over_30,
+            `Highest "adjusted close"` = comma(max_price, accuracy = 1),
+            `Status` = if_else(ticker %in% bad_tickers, "Excluded", "Kept")) %>%
+  kable(align = c("l", "r", "r", "l"), caption = "Stocks with the most extreme daily moves")
+```
+
+```{r price-screen-plot, fig.height = 3.4, eval = length(bad_tickers) > 0}
+prices[[bad_tickers[1]]] %>%
+  ggplot(aes(Date, Adj.Close)) +
+  geom_line(colour = col_neg, linewidth = 0.6) +
+  scale_y_log10(labels = label_comma()) +
+  labs(title = paste0("Yahoo Finance \"adjusted close\" for ", bad_tickers[1]),
+       subtitle = "Prices in the millions and repeated double-digit jumps aren't a real stock price history",
+       x = NULL, y = "Adjusted close (log scale)")
+```
+
+`r if (length(bad_tickers) > 0) paste0("Only ", bad_label, " fails the screen. The likely cause is Paramount Global's 2025 merger with Skydance: the history Yahoo now serves under the old ticker isn't usable. Its ", n_bad, " events are excluded from the main results. The [robustness section](#robustness) shows what happens if they're kept, as in the original R script.") else "No stock fails the screen."`
+
+# Method: the event study
+
+## The idea
+
+Stocks move every day for countless reasons, most of which have nothing to do
+with Truth Social. To isolate the effect of a post we ask: **how did the stock
+do compared with how it *normally* would have done on a day like that?** The
+difference is the **abnormal return**.
+
+We measure "normal" with the **market model**. For each event we take the
+stock's daily returns over roughly one year *before* the post (the
+**estimation window**, trading days −250 to −11) and fit a straight line:
+
+$$R_{it} = \alpha_i + \beta_i \, R_{\text{S\&P 500},t} + \varepsilon_{it}$$
+
+* $\beta_i$ measures how strongly the stock tends to move with the overall market
+  (a β of 1.3 means it typically rises 1.3% when the S&P 500 rises 1%);
+* $\alpha_i$ is its typical return on a day when the market is flat.
+
+In the **event window** (10 trading days before to 10 after the post) we then
+compute:
+
+$$\text{Abnormal return}_{it} = R_{it} - (\hat\alpha_i + \hat\beta_i R_{\text{S\&P 500},t})$$
+
+and add those up to get the **cumulative abnormal return (CAR)**, the total
+"unexplained" move over several days. Finally we average across all events of the
+same sentiment. Averaging matters: any single stock's abnormal return is noisy,
+but noise that has nothing to do with the posts should average out to roughly
+zero across hundreds of events, while a real effect of the posts should not.
+
+```{r windows-diagram, fig.height = 1.9}
+win_df <- tibble(
+  xmin = c(est_start, -win), xmax = c(est_end, win),
+  label = c("Estimation window (days −250 to −11):\nlearn the stock's normal α and β",
+            ""),
+  fill = c("#dfe9f7", "#fde3d6"))
+ggplot(win_df) +
+  geom_rect(aes(xmin = xmin, xmax = xmax, ymin = 0, ymax = 1, fill = I(fill))) +
+  geom_text(aes(x = (xmin + xmax) / 2, y = 0.5, label = label), size = 3.2, lineheight = .9) +
+  geom_segment(aes(x = 0, xend = 0, y = -0.15, yend = 1.15), colour = col_neg, linewidth = 0.8) +
+  annotate("text", x = win + 3, y = 0.5, hjust = 0, size = 3.2, lineheight = .9,
+           label = "Event window\n(days −10 to +10)") +
+  annotate("text", x = 0, y = 1.35, label = "Day 0: the post", size = 3.3,
+           colour = "#191919", fontface = "bold") +
+  scale_x_continuous(breaks = c(-250, -200, -150, -100, -50, 0),
+                     limits = c(est_start - 2, win + 45)) +
+  coord_cartesian(ylim = c(-0.2, 1.5), clip = "off") +
+  labs(x = "Trading days relative to the post", y = NULL) +
+  theme(axis.text.y = element_blank(), panel.grid = element_blank())
+```
+
+The gap between the two windows (days −10 to −1) matters: we don't want the
+"normal" benchmark to be contaminated by any run-up to the post. Including days
+before the post in the event window also lets us check whether stocks were
+already moving *before* Trump wrote about them, either because he was reacting to
+news or because the news leaked early.
+
+## A worked example
+
+```{r example-event-pick}
+# Illustrate with the positive post that had the largest day-0 abnormal return
+ex_id <- day0 %>% filter(sentiment == "Positive") %>%
+  slice_max(Daily_Abn_Return, n = 1) %>% pull(Stock)
+ex_ticker <- day0$ticker[day0$Stock == ex_id]
+ex <- event_window %>% filter(Stock == ex_id)
+ex_par <- params_mm %>% filter(Stock == ex_id)
+```
+
+To show how the calculation works, we use the positive post with the
+**largest** day-0 reaction in the sample. It's an extreme case, not a typical one.
+Take Trump's post about **`r ex$company[1]`** (`r ex_ticker`), whose event day was
+`r format(ex$event_day_t0[1], "%B %d, %Y")`:
+
+> *"`r str_trunc(str_squish(ex$post_text[1]), 300)`"*
+
+Over the prior year `r ex_ticker` had an estimated β of
+`r round(ex_par$beta, 2)` (the S&P 500 explained `r pct(ex_par$r2, 0)` of its
+daily variation). On day 0 the stock returned `r pct(ex$Daily_Return[ex$event_time == 0])`
+while the S&P 500 returned `r pct(ex$SP_Daily_Return[ex$event_time == 0])`. The market
+model predicted `r pct(ex$Expected_Return[ex$event_time == 0])`, so the abnormal
+return was **`r pct(ex$Daily_Abn_Return[ex$event_time == 0])`**. The chart below
+tracks the whole window.
+
+```{r example-event-plot, fig.height = 4}
+ex_long <- ex %>%
+  transmute(event_time,
+            `Actual return`   = cumsum(Daily_Return),
+            `Expected return (market model)` = cumsum(Expected_Return)) %>%
+  pivot_longer(-event_time)
+ggplot(ex_long, aes(event_time, value, colour = name)) +
+  geom_hline(yintercept = 0, colour = "#cccccc") +
+  geom_vline(xintercept = 0, linetype = "dashed", colour = col_grey) +
+  geom_line(linewidth = 0.9) + geom_point(size = 1.6) +
+  scale_colour_manual(values = c(`Actual return` = col_pos,
+                                 `Expected return (market model)` = col_grey)) +
+  scale_y_continuous(labels = label_percent(accuracy = 0.1)) +
+  scale_x_continuous(breaks = seq(-win, win, 2)) +
+  labs(title = paste0(ex_ticker, ": cumulative actual vs. expected return"),
+       subtitle = "The vertical gap between the lines is the cumulative abnormal return (CAR)",
+       x = "Trading days relative to the post", y = "Cumulative return")
+```
+
+Even a striking single case like this can't tell us much on its own. The post may have
+coincided with other news, and plenty of things happen to a stock in three weeks.
+That's why the rest of the analysis averages across all events.
+
+## How well does the market model fit?
+
+```{r beta-dist, fig.height = 3.4}
+params_mm %>%
+  ggplot(aes(beta)) +
+  geom_histogram(binwidth = 0.1, fill = col_pos, colour = "white", linewidth = 0.3) +
+  geom_vline(xintercept = 1, linetype = "dashed", colour = col_grey) +
+  labs(title = "Estimated market betas across events",
+       subtitle = paste0("Median β = ", round(median(params_mm$beta), 2),
+                         "; median R² = ", round(median(params_mm$r2), 2),
+                         ". The market explains a meaningful but partial share of daily moves"),
+       x = "β (sensitivity to the S&P 500)", y = "Events")
+```
+
+# Results
+
+## Day-by-day abnormal returns
+
+```{r ar-by-day, fig.height = 4.8}
+ar_day <- event_window %>%
+  group_by(sentiment, event_time) %>%
+  reframe(mean_ci(Daily_Abn_Return))
+
+ggplot(ar_day, aes(event_time, mean, colour = sentiment)) +
+  geom_hline(yintercept = 0, colour = "#bbbbbb") +
+  geom_vline(xintercept = 0, linetype = "dashed", colour = col_grey) +
+  geom_errorbar(aes(ymin = lo, ymax = hi), width = 0, linewidth = 0.5, alpha = 0.6) +
+  geom_point(size = 2.2) +
+  facet_wrap(~ sentiment, ncol = 2) +
+  scale_colour_manual(values = sent_cols, guide = "none") +
+  scale_y_continuous(labels = label_percent(accuracy = 0.1)) +
+  scale_x_continuous(breaks = seq(-win, win, 5)) +
+  labs(title = "Average abnormal return on each day around the post",
+       subtitle = "Points are means across events; bars are 95% confidence intervals",
+       x = "Trading days relative to the post", y = "Mean abnormal return")
+```
+
+If posts moved prices, we'd expect a point clearly above zero (positive posts) or
+below zero (negative posts) at **day 0**, with a confidence interval that doesn't
+cross zero. On every other day, points should hover around zero.
+
+* For **positive posts**, day 0 is the highest point in the window, at
+  `r pct(pos0)`. Its confidence interval
+  (`r pct(g(t_day0, "Positive", "lo"))` to `r pct(g(t_day0, "Positive", "hi"))`)
+  `r ifelse(g(t_day0, "Positive", "lo") > 0, "sits entirely above zero", "only just touches zero")`.
+* For **negative posts**, day 0 is slightly below zero (`r pct(neg0)`), but the
+  confidence interval (`r pct(g(t_day0, "Negative", "lo"))` to
+  `r pct(g(t_day0, "Negative", "hi"))`) includes zero.
+
+## Cumulative abnormal returns
+
+```{r car-plot, fig.height = 4.5}
+car_day <- event_window %>%
+  group_by(sentiment, event_time) %>%
+  reframe(mean_ci(CAR))
+
+ggplot(car_day, aes(event_time, mean, colour = sentiment, fill = sentiment)) +
+  geom_hline(yintercept = 0, colour = "#bbbbbb") +
+  geom_vline(xintercept = 0, linetype = "dashed", colour = col_grey) +
+  geom_ribbon(aes(ymin = lo, ymax = hi), alpha = 0.12, colour = NA) +
+  geom_line(linewidth = 1) +
+  geom_point(size = 1.5) +
+  scale_colour_manual(values = sent_cols) + scale_fill_manual(values = sent_cols) +
+  scale_y_continuous(labels = label_percent(accuracy = 0.1)) +
+  scale_x_continuous(breaks = seq(-win, win, 2)) +
+  labs(title = "Cumulative abnormal return, day −10 to +10",
+       subtitle = "Running total of unexplained returns; shaded bands are 95% confidence intervals",
+       x = "Trading days relative to the post", y = "Mean CAR")
+```
+
+The CAR adds up the daily abnormal returns from ten days before the post. The two
+lines stay close to zero throughout, and the confidence bands comfortably include
+zero, so there's no sign of a sustained drift either before or after the posts.
+
+## Does the effect last? CAR from the event day onward
+
+```{r post-car, fig.height = 4.2}
+post_day <- event_window %>%
+  filter(event_time >= 0) %>%
+  group_by(sentiment, event_time) %>%
+  reframe(mean_ci(post_CAR))
+
+ggplot(post_day, aes(event_time, mean, colour = sentiment, fill = sentiment)) +
+  geom_hline(yintercept = 0, colour = "#bbbbbb") +
+  geom_ribbon(aes(ymin = lo, ymax = hi), alpha = 0.12, colour = NA) +
+  geom_line(linewidth = 1) + geom_point(size = 1.6) +
+  scale_colour_manual(values = sent_cols) + scale_fill_manual(values = sent_cols) +
+  scale_y_continuous(labels = label_percent(accuracy = 0.1)) +
+  scale_x_continuous(breaks = 0:win) +
+  labs(title = "Cumulative abnormal return starting on the event day",
+       subtitle = "If posts had a lasting effect, the lines would move away from zero and stay there",
+       x = "Trading days after the post", y = "Mean CAR (from day 0)")
+```
+
+The small day-0 gain after positive posts doesn't build into anything durable.
+After ten trading days the average CAR is `r pct(pos10)` for positive posts
+and `r pct(neg10)` for negative posts, and neither is distinguishable from zero.
+
+## Formal tests
+
+Each row tests whether the average across events equals zero (a one-sample
+*t*-test, as in the original R script).
+
+```{r test-table}
+tests <- bind_rows(
+  event_window %>% filter(event_time == 0) %>% group_by(sentiment) %>%
+    reframe(mean_ci(Daily_Abn_Return)) %>% mutate(Measure = "Abnormal return, day 0"),
+  event_window %>% filter(event_time %in% -1:1) %>% group_by(sentiment, Stock) %>%
+    summarise(car = sum(Daily_Abn_Return), .groups = "drop_last") %>%
+    reframe(mean_ci(car)) %>% mutate(Measure = "CAR, day −1 to +1"),
+  event_window %>% filter(event_time == win) %>% group_by(sentiment) %>%
+    reframe(mean_ci(post_CAR)) %>% mutate(Measure = "CAR, day 0 to +10"),
+  event_window %>% filter(event_time == win) %>% group_by(sentiment) %>%
+    reframe(mean_ci(CAR)) %>% mutate(Measure = "CAR, day −10 to +10")
+)
+tests %>%
+  arrange(sentiment) %>%
+  transmute(Posts = as.character(sentiment), Measure, Events = n,
+            Mean = pct(mean), `95% CI` = paste0("[", pct(lo), ", ", pct(hi), "]"),
+            t = round(t, 2), `p-value` = pval(p)) %>%
+  kable(align = c("l", "l", "r", "r", "c", "r", "r"))
+```
+
+A p-value below 0.05 is the conventional threshold for "unlikely to be due to
+chance alone". `r n_sig <- sum(tests$p < 0.05); if (n_sig == 0) "None of these measures clears it." else paste(n_sig, "of these measures clear it.")`
+The closest is the day-0 abnormal return after positive posts (p = `r pval(pos0_p)`).
+
+## The spread behind the averages
+
+```{r day0-distribution, fig.height = 3.8}
+lim <- 0.10
+day0 %>%
+  mutate(clipped = pmax(pmin(Daily_Abn_Return, lim), -lim)) %>%
+  ggplot(aes(clipped, sentiment, colour = sentiment)) +
+  geom_vline(xintercept = 0, colour = "#bbbbbb") +
+  geom_jitter(height = 0.18, width = 0, alpha = 0.45, size = 1.6) +
+  stat_summary(fun = mean, geom = "point", shape = 23, size = 4,
+               fill = "white", stroke = 1.2) +
+  scale_colour_manual(values = sent_cols, guide = "none") +
+  scale_x_continuous(labels = label_percent(), limits = c(-lim, lim)) +
+  labs(title = "Day-0 abnormal returns for every event",
+       subtitle = "Each dot is one event; the white diamond is the average",
+       caption = "Values beyond ±10% are drawn at the edge of the chart.",
+       x = "Abnormal return on day 0", y = NULL) +
+  theme(panel.grid.major.y = element_blank(), panel.grid.major.x = element_line(colour = "#ececec"))
+```
+
+This chart puts the averages in perspective. Individual reactions range from
+large gains to large losses after *both* kinds of post, and the average effect is
+small next to that spread. The median day-0 abnormal return is
+`r pct(median(day0$Daily_Abn_Return[day0$sentiment == "Positive"]))` for positive
+posts and `r pct(median(day0$Daily_Abn_Return[day0$sentiment == "Negative"]))` for
+negative posts. Even a well-informed trader couldn't count on a post moving a
+particular stock in a particular direction.
+
+# Robustness checks {#robustness}
+
+Below we re-run the day-0 test in different ways and on different slices of the
+data. Each row is a separate average with its 95% confidence interval. The top
+panel changes the *specification*:
+
+* **Main analysis**: the results reported above (corrupted `r bad_label` data excluded).
+* **Original script**: every event, as in `Truth_Social_Event_Study.R`.
+* **Winsorized**: every abnormal return is capped at the 1st and 99th percentiles,
+  so no single extreme value can dominate the average.
+
+The remaining panels split the main sample by features of the post.
+
+```{r subgroups, fig.height = 6.5}
+p01 <- quantile(event_window$Daily_Abn_Return, c(.01, .99))
+d0 <- day0 %>% mutate(wins = pmin(pmax(Daily_Abn_Return, p01[1]), p01[2]))
+
+sub <- bind_rows(
+  d0 %>% group_by(sentiment) %>% reframe(mean_ci(Daily_Abn_Return)) %>%
+    mutate(group = "Specification", level = "Main analysis"),
+  ew_all %>% filter(event_time == 0) %>% group_by(sentiment) %>%
+    reframe(mean_ci(Daily_Abn_Return)) %>%
+    mutate(group = "Specification", level = "Original script (all events)"),
+  d0 %>% group_by(sentiment) %>% reframe(mean_ci(wins)) %>%
+    mutate(group = "Specification", level = "Winsorized at 1%/99%"),
+  d0 %>% group_by(sentiment, level = trump_status) %>% reframe(mean_ci(Daily_Abn_Return)) %>%
+    mutate(group = "Trump's status"),
+  d0 %>% group_by(sentiment, level = if_else(has_action_or_threat == "Yes",
+                                             "Explicit action / threat", "Opinion only")) %>%
+    reframe(mean_ci(Daily_Abn_Return)) %>% mutate(group = "Content"),
+  d0 %>% group_by(sentiment, level = if_else(company_is_primary_target == "Yes",
+                                             "Company is main subject", "Company mentioned in passing")) %>%
+    reframe(mean_ci(Daily_Abn_Return)) %>% mutate(group = "Content"),
+  d0 %>% group_by(sentiment, level = if_else(market_session_at_post == "Regular session",
+                                             "Posted during market hours", "Posted outside market hours")) %>%
+    reframe(mean_ci(Daily_Abn_Return)) %>% mutate(group = "Timing")
+) %>%
+  filter(n >= 5) %>%
+  mutate(group = factor(group, c("Specification", "Trump's status", "Content", "Timing")),
+         level = fct_rev(fct_inorder(level)))
+
+ggplot(sub, aes(mean, level, colour = sentiment)) +
+  geom_vline(xintercept = 0, colour = "#bbbbbb") +
+  geom_errorbarh(aes(xmin = lo, xmax = hi), height = 0, linewidth = 0.7) +
+  geom_point(size = 2.4) +
+  geom_text(aes(x = hi, label = paste0("n=", n)), hjust = -0.25, size = 2.8,
+            colour = "#666666") +
+  facet_grid(group ~ sentiment, scales = "free_y", space = "free_y") +
+  scale_colour_manual(values = sent_cols, guide = "none") +
+  scale_x_continuous(labels = label_percent(accuracy = 1), breaks = seq(-0.04, 0.04, 0.01),
+                     expand = expansion(mult = c(0.05, 0.15))) +
+  labs(title = "Day-0 abnormal return by type of post",
+       subtitle = "Points are averages; lines are 95% confidence intervals; n = number of events",
+       x = "Mean abnormal return on day 0", y = NULL) +
+  theme(panel.grid.major.y = element_blank(),
+        panel.grid.major.x = element_line(colour = "#ececec"),
+        strip.text.y = element_text(angle = 0, hjust = 0),
+        panel.spacing = unit(0.8, "lines"))
+```
+
+The broad pattern holds across these checks: positive posts show a small positive
+day-0 average, and negative posts show a small average close to zero. The one
+exception is the original-script row for negative posts, which a single corrupted
+Paramount price pulls upward. Subgroups are smaller, so their
+intervals are wider. Differences between subgroups should be read as suggestive,
+not conclusive.
+
+# Conclusions
+
+1. **Praise may matter a little; attacks matter less than you'd expect.** Stocks
+   Trump praised outperformed the market by about `r pct(pos0, 1)` on the first
+   trading day after the post (`r sig(pos0_p)`). Stocks he attacked moved by
+   `r pct(neg0, 1)` on average (`r sig(neg0_p)`).
+2. **Any effect fades quickly.** Ten trading days later there is no meaningful
+   cumulative difference for either kind of post, consistent with a brief burst
+   of attention rather than a lasting change in the company's value.
+3. **Markets appear to discount most posts.** Many negative posts repeat familiar
+   complaints about media and tech companies ("fake news", "censorship"). That
+   kind of opinion tells investors little about future profits, so a muted reaction
+   is consistent with markets that price in only genuinely new information.
+
+# Limitations
+
+* **Daily data is coarse.** If traders react within minutes, much of that reaction
+  could be mixed into a whole day of other news. Intraday prices would sharpen
+  the test.
+* **Confounding news.** Trump often posts *in response* to news about a company
+  (an earnings report, a lawsuit, a deal). The abnormal return on day 0 may
+  reflect that news rather than the post itself.
+* **Repeated mentions.** Some companies are mentioned many times, sometimes within
+  days of each other, so their event windows overlap and the events are not fully
+  independent. Our standard errors treat them as independent, which makes our
+  confidence intervals somewhat too narrow.
+* **Sentiment is a judgment call.** Each post was labelled by hand. Posts that
+  are mixed or sarcastic are hard to classify, and the analysis uses only two
+  categories.
+* **Price data.** Prices come from Yahoo Finance. Corporate actions such as
+  mergers, ticker changes and splits can create errors. We screened for these (see
+  [Checking the price data](#price-check)), but subtler errors could remain.
+* **Sample size.** With a few hundred events and noisy individual stock returns,
+  the study can detect an average effect of roughly one percentage point but
+  could miss smaller ones.
+
+# Appendix: reproducing this report {-}
+
+* **Inputs:** `trump_truth_company_events.csv` (the hand-coded events) and daily
+  adjusted closing prices from Yahoo Finance via `quantmod`.
+* **Analysis code:** the `pipeline` chunk at the top of this document mirrors
+  `Truth_Social_Event_Study.R`. Click **Code** next to any figure to see how it
+  was made.
+* **Price cache:** prices are saved to `price_cache.rds` the first time the report
+  is knit, which takes a few minutes. Knit with `params = list(refresh_prices = TRUE)` to
+  download fresh data. Prices were last pulled on
+  `r format(cache$pulled, "%B %d, %Y")`.
+
+```{r session-info, echo = FALSE}
+cat(R.version.string, "\n")
+cat("Packages:", paste(sapply(c("tidyverse", "quantmod", "lubridate", "scales"),
+                          function(p) paste(p, packageVersion(p))), collapse = ", "))
+```
